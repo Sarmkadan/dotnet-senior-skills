@@ -88,9 +88,12 @@ def extract_csharp_blocks(skill_file: Path) -> list[tuple[int, str]]:
 def validate_csharp_sample(skill_file: Path, line_num: int, code: str) -> bool:
     """Validate a C# sample by attempting to compile it."""
     # Check for opt-out marker
-    if '// non-compiling: illustrative' in code:
+    if code.startswith('// non-compiling: illustrative'):
         print(f"  Skipping non-compiling block (line {line_num}) in {skill_file}")
         return True
+
+    # Check for type declarations
+    has_type_declarations = bool(re.search(r'\b(class|struct|interface|enum|record)\b', code))
 
     # Try to compile the code as-is first
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -99,7 +102,24 @@ def validate_csharp_sample(skill_file: Path, line_num: int, code: str) -> bool:
 
         # Create csproj
         csproj = proj_dir / "sample.csproj"
-        csproj.write_text("""<Project Sdk="Microsoft.NET.Sdk">
+        if has_type_declarations:
+            csproj.write_text("""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <OutputType>Library</OutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="8.0.0" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="8.0.0" />
+  </ItemGroup>
+</Project>
+""")
+        else:
+            csproj.write_text("""<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -116,13 +136,24 @@ def validate_csharp_sample(skill_file: Path, line_num: int, code: str) -> bool:
 """)
 
         # Create Program.cs with the extracted code
-        # Try to detect if this is a method/class and wrap appropriately
         program_cs = proj_dir / "Program.cs"
 
-        # If code contains async/await and looks like a method body, wrap it
-        if 'async Task' in code or 'async void' in code or 'await' in code:
-            # Wrap in a class with proper structure
-            wrapped_code = f"""// Extracted from: {skill_file}
+        if has_type_declarations:
+            # Write the code as-is for type declarations
+            program_cs.write_text(f"""// Extracted from: {skill_file}
+// Line: {line_num}
+
+using System;
+using System.Threading.Tasks;
+using Microsoft.EntityFrameworkCore;
+
+{code}
+""")
+        else:
+            # If code contains async/await and looks like a method body, wrap it
+            if 'async Task' in code or 'async void' in code or 'await' in code:
+                # Wrap in a class with proper structure
+                program_cs.write_text(f"""// Extracted from: {skill_file}
 // Line: {line_num}
 
 using System;
@@ -137,10 +168,10 @@ public class Program
         {code}
     }}
 }}
-"""
-        else:
-            # Simple top-level statements
-            wrapped_code = f"""// Extracted from: {skill_file}
+""")
+            else:
+                # Simple top-level statements
+                program_cs.write_text(f"""// Extracted from: {skill_file}
 // Line: {line_num}
 
 using System;
@@ -148,9 +179,7 @@ using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 
 {code}
-"""
-
-        program_cs.write_text(wrapped_code)
+""")
 
         # Try to build
         try:
@@ -159,25 +188,26 @@ using Microsoft.EntityFrameworkCore;
                 cwd=proj_dir,
                 capture_output=True,
                 text=True,
-                timeout=30
+                timeout=60
             )
 
             if result.returncode != 0:
                 # If it fails, try with more context
                 if 'Microsoft.EntityFrameworkCore' not in code:
                     # Add using directive
-                    wrapped_code_v2 = wrapped_code.replace(
+                    wrapped_code = program_cs.read_text()
+                    wrapped_code = wrapped_code.replace(
                         'using System;',
                         'using System;\nusing Microsoft.EntityFrameworkCore;'
                     )
-                    program_cs.write_text(wrapped_code_v2)
+                    program_cs.write_text(wrapped_code)
 
                     result = subprocess.run(
                         ["dotnet", "build", "-v", "quiet", "-c", "Release"],
                         cwd=proj_dir,
                         capture_output=True,
                         text=True,
-                        timeout=30
+                        timeout=60
                     )
 
                 if result.returncode != 0:
