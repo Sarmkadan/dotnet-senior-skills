@@ -218,4 +218,83 @@ if [[ ! -f "$user_file" ]]; then
 fi
 assert_eq "keep me" "$(cat "$user_file")" "user-authored file content after uninstall"
 
+# ---------------------------------------------------------------------------
+# 10–12. --upgrade – run against a copy of the repo so the real source is untouched
+# ---------------------------------------------------------------------------
+
+run_logged() {
+  local log="$test_tmp_root/last-run.log"
+  if ! "$@" > "$log" 2>&1; then
+    cat "$log" >&2
+    error "command failed: $*"
+  fi
+}
+
+upgrade_src="$test_tmp_root/upgrade-src"
+cp -a "$SRC/." "$upgrade_src"
+upgrade_target="$test_tmp_root/upgrade-target"
+mkdir -p "$upgrade_target/.git"
+upgrade_manifest="$upgrade_target/.claude/skills/.dotnet-senior-skills-manifest"
+upgrade_skill_rel=".claude/skills/async-await-pitfalls/SKILL.md"
+upgrade_cursor_rel=".cursor/rules/async-await-pitfalls.mdc"
+
+echo "=== Test 10: --upgrade applies upstream changes and keeps manifest entries ==="
+run_logged "$upgrade_src/install.sh" --tools claude,cursor,copilot "$upgrade_target"
+
+echo "<!-- upgrade test: upstream change -->" >> "$upgrade_src/skills/async-await-pitfalls/SKILL.md"
+echo "<!-- upgrade test: upstream change -->" >> "$upgrade_src/$upgrade_cursor_rel"
+
+run_logged "$upgrade_src/install.sh" --upgrade "$upgrade_target"
+
+if ! grep -q 'upgrade test: upstream change' "$upgrade_target/$upgrade_skill_rel"; then
+  error "--upgrade did not update the changed skill file"
+fi
+if ! grep -q 'upgrade test: upstream change' "$upgrade_target/$upgrade_cursor_rel"; then
+  error "--upgrade did not update the changed cursor rule"
+fi
+if ! grep -qxF "$upgrade_skill_rel" "$upgrade_manifest"; then
+  error "manifest no longer lists the upgraded skill file"
+fi
+if ! grep -q '^source-commit:' "$upgrade_target/$upgrade_skill_rel"; then
+  error "upgraded skill file is missing version metadata"
+fi
+
+echo "=== Test 11: --upgrade keeps locally modified files unless --force ==="
+local_rel=".claude/skills/datetime-and-time-handling/SKILL.md"
+echo "<!-- local edit -->" >> "$upgrade_target/$local_rel"
+echo "<!-- upgrade test: upstream change -->" >> "$upgrade_src/skills/datetime-and-time-handling/SKILL.md"
+
+run_logged "$upgrade_src/install.sh" --upgrade "$upgrade_target"
+if grep -q 'upgrade test: upstream change' "$upgrade_target/$local_rel"; then
+  error "--upgrade overwrote a locally modified file without --force"
+fi
+if ! grep -q 'local edit' "$upgrade_target/$local_rel"; then
+  error "--upgrade removed the local edit without --force"
+fi
+
+run_logged "$upgrade_src/install.sh" --upgrade "$upgrade_target" --force
+if ! grep -q 'upgrade test: upstream change' "$upgrade_target/$local_rel"; then
+  error "--upgrade --force did not overwrite the locally modified file"
+fi
+
+echo "=== Test 12: --upgrade installs skills added since the original install ==="
+new_skill_rel=".claude/skills/zz-upgrade-probe/SKILL.md"
+mkdir -p "$upgrade_src/skills/zz-upgrade-probe"
+cat > "$upgrade_src/skills/zz-upgrade-probe/SKILL.md" <<'EOF'
+---
+name: zz-upgrade-probe
+description: Probe skill added after install to exercise --upgrade.
+---
+
+# Probe
+EOF
+
+run_logged "$upgrade_src/install.sh" --upgrade "$upgrade_target"
+if [[ ! -f "$upgrade_target/$new_skill_rel" ]]; then
+  error "--upgrade did not install the skill added to the repo"
+fi
+if ! grep -qxF "$new_skill_rel" "$upgrade_manifest"; then
+  error "manifest does not list the newly installed skill file"
+fi
+
 echo "All tests passed."

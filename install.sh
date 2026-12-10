@@ -289,96 +289,18 @@ if [ "$UNINSTALL" = true ]; then
     rm -f "$MANIFEST_FILE"
   fi
 
+  # Remove the upgrade baseline file
+  BASELINE_FILE="$UNINSTALL_PATH/.claude/skills/.dotnet-senior-skills-hashes"
+  if [ -f "$BASELINE_FILE" ]; then
+    if [ "$DRY_RUN" = true ]; then
+      echo "[dry-run] remove $BASELINE_FILE"
+    else
+      rm -f "$BASELINE_FILE"
+    fi
+  fi
+
   echo "Uninstallation complete!" >&2
   exit 0
-fi
-
-# Handle upgrade mode
-if [ "$UPGRADE" = true ]; then
-  if [ -z "$UPGRADE_PATH" ]; then
-    echo "usage: $0 --upgrade /path/to/upgrade" >&2
-    exit 1
-  fi
-  validate_path_exists "$UPGRADE_PATH"
-
-  MANIFEST_FILE="$UPGRADE_PATH/.claude/skills/.dotnet-senior-skills-manifest"
-  if [ ! -f "$MANIFEST_FILE" ]; then
-    echo "Error: No installation manifest found at $MANIFEST_FILE" >&2
-    echo "This directory does not appear to have files installed by this installer" >&2
-    exit 1
-  fi
-
-  echo "Upgrading files installed by dotnet-senior-skills..." >&2
-
-  # Read manifest and upgrade each file
-  while IFS= read -r line; do
-    if [ -n "$line" ]; then
-      FILE_PATH="$UPGRADE_PATH/$line"
-      if [ -e "$FILE_PATH" ]; then
-        if [ "$DRY_RUN" = true ]; then
-          echo "[dry-run] overwrite $FILE_PATH"
-          continue
-        fi
-        echo "Upgrading: $FILE_PATH" >&2
-        # Upgrade logic here
-# Add version metadata to skill files after upgrade
-if [[ "$line" == .claude/skills/* ]]; then
- add_version_metadata "$FILE_PATH" "$VERSION" "$SOURCE_COMMIT"
-fi
-      else
-        echo "Warning: File not found, skipping: $FILE_PATH" >&2
-      fi
-    fi
-  done < "$MANIFEST_FILE"
-
-  echo "Upgrade complete!" >&2
-  exit 0
-fi
-
-# Handle install mode
-if [ -z "$TARGET" ]; then
-  echo "usage: $0 [--force] [--uninstall /path] [--upgrade /path] <target-project-dir>" >&2
-  exit 1
-fi
-
-validate_path_exists "$TARGET"
-
-# --- Enhanced validation ---
-if [ -z "${SKIP_VALIDATION+x}" ]; then
-  has_project=false
-  has_git=false
-  has_solution=false
-  has_project_file=false
-
-  # Check for .git directory
-  if [ -d "$TARGET/.git" ]; then
-    has_git=true
-  fi
-
-  # Check for solution files (.sln)
-  if [ -n "$(find "$TARGET" -maxdepth 1 -name "*.sln" -print -quit 2>/dev/null)" ]; then
-    has_solution=true
-  fi
-
-  # Check for project files (.csproj, .fsproj, .vbproj)
-  if [ -n "$(find "$TARGET" -maxdepth 1 \( -name "*.csproj" -o -name "*.fsproj" -o -name "*.vbproj" \) -print -quit 2>/dev/null)" ]; then
-    has_project_file=true
-  fi
-
-  # Validate project structure
-  if [ "$has_git$has_solution$has_project_file" = "falsefalsefalse" ]; then
-    echo "Error: Target directory '$TARGET' does not appear to be a valid project root" >&2
-    echo "Expected to find at least one of:" >&2
-    echo " - .git directory (git repository)" >&2
-    echo " - .sln file (Visual Studio solution)" >&2
-    echo " - .csproj/.fsproj/.vbproj file (project file)" >&2
-    exit 1
-  fi
-
-  if [ "$has_git" = false ] && [ "$has_solution$has_project_file" = "falsefalse" ]; then
-    echo "Warning: Target directory '$TARGET' does not appear to be a git repository" >&2
-    echo "but contains solution or project files. Proceeding anyway." >&2
-  fi
 fi
 
 # --- Version information ---
@@ -414,6 +336,7 @@ AGENTS_MD_INSTALLED=0
 WINDSURF_RULES_INSTALLED=0
 CLINE_RULES_INSTALLED=0
 MANIFEST_CONTENT=""
+WRITTEN_RELS=""
 
 # Function to calculate SHA256 hash of a file
 calculate_hash() {
@@ -524,6 +447,7 @@ install_with_backup() {
         fi
         INSTALLED_FILES="$INSTALLED_FILES $dest"
         MANIFEST_CONTENT="$MANIFEST_CONTENT\n$relative_path"
+        WRITTEN_RELS="$WRITTEN_RELS$relative_path"$'\n'
         case "$category" in
           "skills")
             SKILLS_INSTALLED=$((SKILLS_INSTALLED + 1))
@@ -548,6 +472,7 @@ install_with_backup() {
     fi
     INSTALLED_FILES="$INSTALLED_FILES $dest"
     MANIFEST_CONTENT="$MANIFEST_CONTENT\n$relative_path"
+    WRITTEN_RELS="$WRITTEN_RELS$relative_path"$'\n'
     case "$category" in
       "skills")
         SKILLS_INSTALLED=$((SKILLS_INSTALLED + 1))
@@ -566,6 +491,211 @@ install_with_backup() {
     add_version_metadata "$dest" "$VERSION" "$SOURCE_COMMIT"
   fi
 }
+
+# Handle upgrade mode
+if [ "$UPGRADE" = true ]; then
+  if [ -z "$UPGRADE_PATH" ]; then
+    echo "usage: $0 --upgrade /path/to/upgrade" >&2
+    exit 1
+  fi
+  validate_path_exists "$UPGRADE_PATH"
+
+  MANIFEST_FILE="$UPGRADE_PATH/.claude/skills/.dotnet-senior-skills-manifest"
+  if [ ! -f "$MANIFEST_FILE" ]; then
+    echo "Error: No installation manifest found at $MANIFEST_FILE" >&2
+    echo "This directory does not appear to have files installed by this installer" >&2
+    exit 1
+  fi
+
+  BASELINE_FILE="$UPGRADE_PATH/.claude/skills/.dotnet-senior-skills-hashes"
+
+  echo "Upgrading files installed by dotnet-senior-skills..." >&2
+
+  # Map a manifest path (relative to the target) to its upstream file in $SRC.
+  # Target layout mirrors the source layout, except skills: .claude/skills/<x> -> skills/<x>.
+  upstream_source_for() {
+    case "$1" in
+      .claude/skills/.dotnet-senior-skills-*) echo "" ;;
+      .claude/skills/*) echo "$SRC/skills/${1#.claude/skills/}" ;;
+      .cursor/rules/*|.windsurfrules/*|.clinerules/*|.github/copilot-instructions.md|AGENTS.md) echo "$SRC/$1" ;;
+      *) echo "" ;;
+    esac
+  }
+
+  # Hash recorded at install/upgrade time for a manifest path; empty if none.
+  baseline_hash_for() {
+    if [ ! -f "$BASELINE_FILE" ]; then
+      return 0
+    fi
+    awk -v r="$1" '{ h = $1; sub(/^[^ ]+ /, ""); if ($0 == r) { print h; exit } }' "$BASELINE_FILE"
+  }
+
+  # Upgrade one manifest entry. Appends the entry to NEW_MANIFEST and, when its
+  # installed hash is known, to NEW_BASELINE.
+  upgrade_entry() {
+    local rel="$1"
+    local dest="$UPGRADE_PATH/$rel"
+    local src tmp recorded current new_hash="" modified=false
+
+    echo "$rel" >> "$NEW_MANIFEST"
+    recorded=$(baseline_hash_for "$rel")
+    src=$(upstream_source_for "$rel")
+
+    if [ -z "$src" ] || [ ! -f "$src" ]; then
+      echo "Warning: No upstream source for $rel, leaving it unchanged" >&2
+    elif [ ! -f "$dest" ]; then
+      echo "Warning: File not found, skipping: $dest" >&2
+    else
+      tmp=$(mktemp)
+      cp "$src" "$tmp"
+      if [[ "$rel" == .claude/skills/* ]]; then
+        add_version_metadata "$tmp" "$VERSION" "$SOURCE_COMMIT"
+      fi
+
+      if cmp -s "$tmp" "$dest"; then
+        echo "Up to date: $dest" >&2
+        new_hash=$(calculate_hash "$dest")
+      else
+        # is_file_modified() compares against the current source, which never matches an
+        # installed skill (version metadata is added). Compare against the install-time hash.
+        current=$(calculate_hash "$dest")
+        if [ -z "$recorded" ] || [ "$current" != "$recorded" ]; then
+          modified=true
+        fi
+
+        if [ "$modified" = true ] && [ "$FORCE" = false ]; then
+          if [ -z "$recorded" ]; then
+            echo "Warning: No install record for $dest, cannot verify local changes, skipping (use --force to overwrite)" >&2
+          else
+            echo "Warning: File has been locally modified, skipping to preserve changes: $dest" >&2
+          fi
+        elif [ "$DRY_RUN" = true ]; then
+          echo "[dry-run] overwrite $dest"
+        else
+          if [ "$modified" = true ]; then
+            echo "Warning: Overwriting locally modified file (--force): $dest" >&2
+          fi
+          echo "Upgrading: $dest" >&2
+          cp -f "$tmp" "$dest"
+          new_hash=$(calculate_hash "$dest")
+        fi
+      fi
+      rm -f "$tmp"
+    fi
+
+    # Keep the previous record for files that were not written
+    if [ -z "$new_hash" ]; then
+      new_hash="$recorded"
+    fi
+    if [ -n "$new_hash" ]; then
+      echo "$new_hash $rel" >> "$NEW_BASELINE"
+    fi
+  }
+
+  MANIFEST_ENTRIES=$(mktemp)
+  NEW_MANIFEST=$(mktemp)
+  NEW_BASELINE=$(mktemp)
+
+  # Normalise the manifest: older installs wrote it as one line with literal "\n" separators.
+  printf '%b\n' "$(cat "$MANIFEST_FILE")" | sed '/^$/d' | awk '!seen[$0]++' > "$MANIFEST_ENTRIES"
+
+  while IFS= read -r rel; do
+    upgrade_entry "$rel"
+  done < "$MANIFEST_ENTRIES"
+
+  # Install skills added to the repo since the original install
+  if [ -d "$SRC/skills" ]; then
+    for skill_dir in "$SRC/skills"/*/; do
+      if [ ! -d "$skill_dir" ]; then
+        continue
+      fi
+      skill_dir_no_slash="${skill_dir%/}"
+      skill_name=$(basename "$skill_dir_no_slash")
+      category=$(extract_category "$skill_name")
+      if ! should_install_category "$category"; then
+        echo "Skipping skill category: $category" >&2
+        continue
+      fi
+
+      while IFS= read -r skill_file; do
+        rel=".claude/skills/$skill_name/${skill_file#$skill_dir_no_slash/}"
+        if grep -qxF "$rel" "$MANIFEST_ENTRIES"; then
+          continue
+        fi
+        dest="$UPGRADE_PATH/$rel"
+        if [ -e "$dest" ]; then
+          echo "Warning: Not installed by dotnet-senior-skills, leaving unchanged: $dest" >&2
+          continue
+        fi
+        if [ "$DRY_RUN" = true ]; then
+          echo "[dry-run] copy $dest"
+          continue
+        fi
+        mkdir -p "$(dirname "$dest")"
+        cp -f "$skill_file" "$dest"
+        add_version_metadata "$dest" "$VERSION" "$SOURCE_COMMIT"
+        echo "Installing new file: $dest" >&2
+        echo "$rel" >> "$NEW_MANIFEST"
+        echo "$(calculate_hash "$dest") $rel" >> "$NEW_BASELINE"
+      done < <(find "$skill_dir_no_slash" -type f)
+    done
+  fi
+
+  if [ "$DRY_RUN" = false ]; then
+    cat "$NEW_MANIFEST" > "$MANIFEST_FILE"
+    cat "$NEW_BASELINE" > "$BASELINE_FILE"
+  fi
+  rm -f "$MANIFEST_ENTRIES" "$NEW_MANIFEST" "$NEW_BASELINE"
+
+  echo "Upgrade complete!" >&2
+  exit 0
+fi
+
+# Handle install mode
+if [ -z "$TARGET" ]; then
+  echo "usage: $0 [--force] [--uninstall /path] [--upgrade /path] <target-project-dir>" >&2
+  exit 1
+fi
+
+validate_path_exists "$TARGET"
+
+# --- Enhanced validation ---
+if [ -z "${SKIP_VALIDATION+x}" ]; then
+  has_project=false
+  has_git=false
+  has_solution=false
+  has_project_file=false
+
+  # Check for .git directory
+  if [ -d "$TARGET/.git" ]; then
+    has_git=true
+  fi
+
+  # Check for solution files (.sln)
+  if [ -n "$(find "$TARGET" -maxdepth 1 -name "*.sln" -print -quit 2>/dev/null)" ]; then
+    has_solution=true
+  fi
+
+  # Check for project files (.csproj, .fsproj, .vbproj)
+  if [ -n "$(find "$TARGET" -maxdepth 1 \( -name "*.csproj" -o -name "*.fsproj" -o -name "*.vbproj" \) -print -quit 2>/dev/null)" ]; then
+    has_project_file=true
+  fi
+
+  # Validate project structure
+  if [ "$has_git$has_solution$has_project_file" = "falsefalsefalse" ]; then
+    echo "Error: Target directory '$TARGET' does not appear to be a valid project root" >&2
+    echo "Expected to find at least one of:" >&2
+    echo " - .git directory (git repository)" >&2
+    echo " - .sln file (Visual Studio solution)" >&2
+    echo " - .csproj/.fsproj/.vbproj file (project file)" >&2
+    exit 1
+  fi
+
+  if [ "$has_git" = false ] && [ "$has_solution$has_project_file" = "falsefalse" ]; then
+    echo "Warning: Target directory '$TARGET' does not appear to be a git repository" >&2
+    echo "but contains solution or project files. Proceeding anyway." >&2
+  fi
+fi
 
 # --- Create target directories ---
 if [ "$DRY_RUN" = false ]; then
@@ -716,7 +846,15 @@ fi
 # --- Write manifest file ---
 if [ -n "$MANIFEST_CONTENT" ] && [ "$DRY_RUN" = false ]; then
   MANIFEST_FILE="$TARGET/.claude/skills/.dotnet-senior-skills-manifest"
-  echo "$MANIFEST_CONTENT" | sed '/^$/d' > "$MANIFEST_FILE"
+  printf '%b\n' "$MANIFEST_CONTENT" | sed '/^$/d' > "$MANIFEST_FILE"
+fi
+
+# --- Write install baseline (hashes of installed files, used by --upgrade to detect local edits) ---
+if [ -n "$WRITTEN_RELS" ] && [ "$DRY_RUN" = false ]; then
+  BASELINE_FILE="$TARGET/.claude/skills/.dotnet-senior-skills-hashes"
+  printf '%s' "$WRITTEN_RELS" | sed '/^$/d' | while IFS= read -r rel; do
+    echo "$(calculate_hash "$TARGET/$rel") $rel"
+  done > "$BASELINE_FILE"
 fi
 
 if [ "$DRY_RUN" = true ] && [ -n "$INSTALLED_FILES" ]; then
