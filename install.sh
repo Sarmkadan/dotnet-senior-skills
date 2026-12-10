@@ -367,8 +367,7 @@ COPILOT_INSTRUCTIONS_INSTALLED=0
 AGENTS_MD_INSTALLED=0
 WINDSURF_RULES_INSTALLED=0
 CLINE_RULES_INSTALLED=0
-MANIFEST_CONTENT=""
-WRITTEN_RELS=""
+RECORDED_RELS=""
 
 # Function to calculate SHA256 hash of a file
 calculate_hash() {
@@ -458,70 +457,67 @@ install_with_backup() {
   local dest="$2"
   local category="$3"
   local relative_path="$4"
+  local prepared action
 
-  if [ -e "$dest" ]; then
-    if [ "$FORCE" = false ]; then
-      if is_file_modified "$dest" "$src"; then
-        echo "Warning: File has been locally modified, skipping to preserve changes: $dest" >&2
-        return 0
-      else
-        echo "Error: Destination already exists and --force not specified: $dest" >&2
-        echo "Use --force to overwrite existing files" >&2
-        exit 1
-      fi
-    else
-      if ! cmp -s "$src" "$dest"; then
-        if [ "$DRY_RUN" = true ]; then
-          echo "[dry-run] overwrite $dest"
-        else
-          echo "Warning: Overwriting existing file with different content: $dest" >&2
-          cp -f "$src" "$dest"
-        fi
-        INSTALLED_FILES="$INSTALLED_FILES $dest"
-        MANIFEST_CONTENT="$MANIFEST_CONTENT\n$relative_path"
-        WRITTEN_RELS="$WRITTEN_RELS$relative_path"$'\n'
-        case "$category" in
-          "skills")
-            SKILLS_INSTALLED=$((SKILLS_INSTALLED + 1))
-            ;;
-          "cursor")
-            CURSOR_RULES_INSTALLED=$((CURSOR_RULES_INSTALLED + 1))
-            ;;
-          "copilot")
-            COPILOT_INSTRUCTIONS_INSTALLED=$((COPILOT_INSTRUCTIONS_INSTALLED + 1))
-            ;;
-        esac
-      else
-        echo "Skipping unchanged file: $dest" >&2
-      fi
-    fi
+  # Compare and copy the content that would be installed (skills get version metadata),
+  # so an untouched installed skill is recognised as unchanged on a re-run.
+  prepared=$(mktemp)
+  cp "$src" "$prepared"
+  if [ "$category" = "skills" ]; then
+    add_version_metadata "$prepared" "$VERSION" "$SOURCE_COMMIT"
+  fi
+
+  if [ ! -e "$dest" ]; then
+    action="copy"
+  elif ! is_file_modified "$dest" "$prepared"; then
+    action="unchanged"
+  elif [ "$FORCE" = true ]; then
+    action="overwrite"
   else
-    if [ "$DRY_RUN" = true ]; then
-      echo "[dry-run] copy $dest"
-    else
-      mkdir -p "$(dirname "$dest")"
-      cp -f "$src" "$dest"
-    fi
-    INSTALLED_FILES="$INSTALLED_FILES $dest"
-    MANIFEST_CONTENT="$MANIFEST_CONTENT\n$relative_path"
-    WRITTEN_RELS="$WRITTEN_RELS$relative_path"$'\n'
-    case "$category" in
-      "skills")
-        SKILLS_INSTALLED=$((SKILLS_INSTALLED + 1))
-        ;;
-      "cursor")
-        CURSOR_RULES_INSTALLED=$((CURSOR_RULES_INSTALLED + 1))
-        ;;
-      "copilot")
-        COPILOT_INSTRUCTIONS_INSTALLED=$((COPILOT_INSTRUCTIONS_INSTALLED + 1))
-        ;;
-    esac
+    action="modified"
   fi
 
-  # Add version metadata to skill files after installation
-  if [ "$category" = "skills" ] && [ "$DRY_RUN" = false ]; then
-    add_version_metadata "$dest" "$VERSION" "$SOURCE_COMMIT"
+  case "$action" in
+    unchanged)
+      echo "Skipping unchanged file: $dest" >&2
+      ;;
+    modified)
+      echo "Warning: File has been locally modified, skipping to preserve changes: $dest" >&2
+      rm -f "$prepared"
+      return 0
+      ;;
+    copy|overwrite)
+      if [ "$DRY_RUN" = true ]; then
+        echo "[dry-run] $action $dest"
+      else
+        if [ "$action" = "overwrite" ]; then
+          echo "Warning: Overwriting existing file with different content: $dest" >&2
+        fi
+        mkdir -p "$(dirname "$dest")"
+        cp -f "$prepared" "$dest"
+      fi
+      INSTALLED_FILES="$INSTALLED_FILES $dest"
+      case "$category" in
+        "skills")
+          SKILLS_INSTALLED=$((SKILLS_INSTALLED + 1))
+          ;;
+        "cursor")
+          CURSOR_RULES_INSTALLED=$((CURSOR_RULES_INSTALLED + 1))
+          ;;
+        "copilot")
+          COPILOT_INSTRUCTIONS_INSTALLED=$((COPILOT_INSTRUCTIONS_INSTALLED + 1))
+          ;;
+      esac
+      ;;
+  esac
+
+  # Files that are now in place with our content belong in the manifest (and baseline),
+  # whether they were just written or were already identical.
+  if [ "$action" != "modified" ]; then
+    RECORDED_RELS="$RECORDED_RELS$relative_path"$'\n'
   fi
+
+  rm -f "$prepared"
 }
 
 # Handle upgrade mode
@@ -741,15 +737,9 @@ mkdir -p "$TARGET/.claude/skills" "$TARGET/.cursor/rules" "$TARGET/.github" || {
 }
 fi
 
-# --- Check if already installed ---
-MANIFEST_FILE="$TARGET/.claude/skills/.dotnet-senior-skills-manifest"
-if [ -f "$MANIFEST_FILE" ]; then
-  echo "Warning: Files appear to be already installed in $TARGET" >&2
-  echo "Use --force to reinstall or --uninstall /path to remove first" >&2
-  exit 1
-fi
-
 # --- Install skills ---
+# An existing manifest does not block the run: each file is compared individually
+# (identical -> unchanged, modified -> skipped unless --force) and the manifest is merged.
 skills_should_install=false
 for tool in $(echo "$TOOLS" | tr ',' ' '); do
   if [ "$tool" = "claude" ]; then
@@ -791,17 +781,6 @@ skill_dest="$TARGET/.claude/skills/$skill_name"
 
   # Count installed skill files
   SKILLS_INSTALLED=$(find "$TARGET/.claude/skills" -type f 2>/dev/null | wc -l || echo 0)
-
-  # Add skills to manifest
-  if [ -d "$TARGET/.claude/skills" ]; then
-    find "$TARGET/.claude/skills" -type f > /tmp/manifest_skills.txt 2>/dev/null || touch /tmp/manifest_skills.txt
-    while IFS= read -r file; do
-      [ -n "$file" ] || continue
-      relative_path=".claude/skills/${file#$TARGET/.claude/skills/}"
-      MANIFEST_CONTENT="$MANIFEST_CONTENT\n$relative_path"
-    done < /tmp/manifest_skills.txt
-    rm -f /tmp/manifest_skills.txt
-  fi
 else
   echo "Error: Source skills directory not found: $SRC/skills" >&2
   exit 1
@@ -879,18 +858,38 @@ if [ "$copilot_should_install" = true ]; then
   fi
 fi
 
-# --- Write manifest file ---
-if [ -n "$MANIFEST_CONTENT" ] && [ "$DRY_RUN" = false ]; then
-  MANIFEST_FILE="$TARGET/.claude/skills/.dotnet-senior-skills-manifest"
-  printf '%b\n' "$MANIFEST_CONTENT" | sed '/^$/d' > "$MANIFEST_FILE"
-fi
+# --- Merge manifest and install baseline (hashes used by --upgrade to detect local edits) ---
+# Existing entries are kept and this run's entries are appended, without duplicates.
+# Baseline hashes are refreshed only for files this run placed or verified; other records are kept.
+MANIFEST_FILE="$TARGET/.claude/skills/.dotnet-senior-skills-manifest"
+BASELINE_FILE="$TARGET/.claude/skills/.dotnet-senior-skills-hashes"
+if [ -n "$RECORDED_RELS" ] && [ "$DRY_RUN" = false ]; then
+  recorded_list=$(mktemp)
+  merged_manifest=$(mktemp)
+  merged_baseline=$(mktemp)
 
-# --- Write install baseline (hashes of installed files, used by --upgrade to detect local edits) ---
-if [ -n "$WRITTEN_RELS" ] && [ "$DRY_RUN" = false ]; then
-  BASELINE_FILE="$TARGET/.claude/skills/.dotnet-senior-skills-hashes"
-  printf '%s' "$WRITTEN_RELS" | sed '/^$/d' | while IFS= read -r rel; do
+  printf '%s' "$RECORDED_RELS" | sed '/^$/d' > "$recorded_list"
+
+  # Normalise an existing manifest the same way --upgrade does (older installs used literal "\n").
+  {
+    if [ -f "$MANIFEST_FILE" ]; then
+      printf '%b\n' "$(cat "$MANIFEST_FILE")" | sed '/^$/d'
+    fi
+    cat "$recorded_list"
+  } | awk '!seen[$0]++' > "$merged_manifest"
+
+  while IFS= read -r rel; do
     echo "$(calculate_hash "$TARGET/$rel") $rel"
-  done > "$BASELINE_FILE"
+  done < "$recorded_list" > "$merged_baseline"
+  if [ -f "$BASELINE_FILE" ]; then
+    awk 'NR == FNR { recorded[$0] = 1; next }
+         { rel = $0; sub(/^[^ ]+ /, "", rel); if (!(rel in recorded)) print }' \
+      "$recorded_list" "$BASELINE_FILE" >> "$merged_baseline"
+  fi
+
+  cat "$merged_manifest" > "$MANIFEST_FILE"
+  cat "$merged_baseline" > "$BASELINE_FILE"
+  rm -f "$recorded_list" "$merged_manifest" "$merged_baseline"
 fi
 
 if [ "$DRY_RUN" = true ] && [ -n "$INSTALLED_FILES" ]; then
@@ -935,6 +934,8 @@ if [ -n "$INSTALLED_FILES" ]; then
   done
   echo "\nTarget: $TARGET" >&2
   echo "\nManifest created: $MANIFEST_FILE" >&2
+elif [ -n "$RECORDED_RELS" ]; then
+  echo "All installed files are already up to date: $TARGET" >&2
 else
   if [ "$DRY_RUN" = true ]; then
     exit 0

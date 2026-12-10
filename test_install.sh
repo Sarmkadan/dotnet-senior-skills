@@ -56,7 +56,7 @@ mkdir -p "$tmp_target"
 mkdir -p "$tmp_target/.git"   # satisfy validation (git repo)
 
 echo "=== Test 1: first install (should succeed) ==="
-code=$(run_install "$tmp_target")
+code=$(run_install "$tmp_target" --tools claude)
 assert_eq 0 "$code" "first install exit code"
 
 manifest1="$tmp_target/.claude/skills/.dotnet-senior-skills-manifest"
@@ -64,10 +64,11 @@ if [[ ! -f "$manifest1" ]]; then
   error "Manifest not created on first install"
 fi
 manifest_content1=$(cat "$manifest1")
+assert_eq "" "$(sort "$manifest1" | uniq -d)" "first install manifest has no duplicate lines"
 
-echo "=== Test 1: second install (should fail, no duplicate) ==="
-code=$(run_install "$tmp_target")
-assert_eq 1 "$code" "second install exit code (expected failure due to existing manifest)"
+echo "=== Test 1: second install (should succeed as a no-op, no duplicate) ==="
+code=$(run_install "$tmp_target" --tools claude)
+assert_eq 0 "$code" "second install exit code (identical files are a no-op)"
 
 manifest2="$tmp_target/.claude/skills/.dotnet-senior-skills-manifest"
 manifest_content2=$(cat "$manifest2")
@@ -91,7 +92,7 @@ mkdir -p "$tmp_with_spaces"
 spaced_dir="${tmp_with_spaces}/my project with spaces"
 mkdir -p "$spaced_dir/.git"
 echo "=== Test 3: install into path with spaces ==="
-code=$(run_install "$spaced_dir")
+code=$(run_install "$spaced_dir" --tools claude)
 assert_eq 0 "$code" "install into spaced path exit code"
 
 # Verify a skill file was copied
@@ -117,7 +118,7 @@ hash_before=$(sha256sum "$user_skill_file" | awk '{print $1}')
 
 echo "=== Test 4: reinstall without --force (should skip modified file) ==="
 code=$(run_install "$tmp_target")
-assert_eq 1 "$code" "reinstall without --force should exit with error due to manifest"
+assert_eq 0 "$code" "reinstall without --force should skip the modified file and succeed"
 
 # Hash should be unchanged
 hash_after=$(sha256sum "$user_skill_file" | awk '{print $1}')
@@ -328,5 +329,57 @@ run_logged "$SRC/install.sh" --upgrade "$upgrade_traversal_target" --force
 if [[ "$(cat "$outside_file")" != "keep me outside" ]]; then
   error "--upgrade modified a file outside the target via a traversal manifest entry"
 fi
+
+# ---------------------------------------------------------------------------
+# 14. Re-run without --force over identical files – no-op, manifest not duplicated
+# ---------------------------------------------------------------------------
+
+rerun_target="$test_tmp_root/rerun-identical"
+mkdir -p "$rerun_target/.git"
+rerun_manifest="$rerun_target/.claude/skills/.dotnet-senior-skills-manifest"
+rerun_log="$test_tmp_root/rerun-identical.log"
+
+echo "=== Test 14: re-run without --force over identical files is a no-op ==="
+run_logged "$SRC/install.sh" --tools claude "$rerun_target"
+rerun_hashes_before=$(find "$rerun_target/.claude" -type f -exec sha256sum {} + | sort)
+rerun_manifest_before=$(cat "$rerun_manifest")
+
+"$SRC/install.sh" --tools claude "$rerun_target" > "$rerun_log" 2>&1
+if grep -q 'locally modified' "$rerun_log"; then
+  error "re-run over identical files reported a local modification"
+fi
+if ! grep -q 'Skipping unchanged file' "$rerun_log"; then
+  error "re-run did not report the identical files as unchanged"
+fi
+assert_eq "$rerun_hashes_before" "$(find "$rerun_target/.claude" -type f -exec sha256sum {} + | sort)" \
+  "files unchanged after identical re-run"
+assert_eq "$rerun_manifest_before" "$(cat "$rerun_manifest")" "manifest unchanged after identical re-run"
+assert_eq "" "$(sort "$rerun_manifest" | uniq -d)" "manifest has no duplicate lines after re-run"
+
+# ---------------------------------------------------------------------------
+# 15. --force over an existing install – overwrites, merges manifest without duplicates
+# ---------------------------------------------------------------------------
+
+force_target="$test_tmp_root/force-over-install"
+mkdir -p "$force_target/.git"
+force_manifest="$force_target/.claude/skills/.dotnet-senior-skills-manifest"
+force_skill_rel=".claude/skills/async-await-pitfalls/SKILL.md"
+
+echo "=== Test 15: --force over an existing install overwrites and merges the manifest ==="
+run_logged "$SRC/install.sh" --tools claude "$force_target"
+manifest_before_force=$(cat "$force_manifest")
+echo "<!-- force test: local edit -->" >> "$force_target/$force_skill_rel"
+echo "keep me" > "$force_target/.claude/skills/user-notes.txt"
+
+run_logged "$SRC/install.sh" --tools claude --force "$force_target"
+if grep -q 'force test: local edit' "$force_target/$force_skill_rel"; then
+  error "--force did not overwrite the locally modified skill file"
+fi
+assert_eq "$manifest_before_force" "$(cat "$force_manifest")" "--force keeps the manifest entries without changing them"
+assert_eq "" "$(sort "$force_manifest" | uniq -d)" "--force leaves no duplicate manifest lines"
+if grep -qx '.claude/skills/user-notes.txt' "$force_manifest"; then
+  error "--force added a user-authored file to the manifest"
+fi
+assert_eq "keep me" "$(cat "$force_target/.claude/skills/user-notes.txt")" "--force kept the user-authored file"
 
 echo "All tests passed."
