@@ -248,6 +248,34 @@ if [ -n "$SKIP_CATEGORIES" ]; then
   SKIP_CATEGORIES=$(echo "$SKIP_CATEGORIES" | tr '[:upper:]' '[:lower:]')
 fi
 
+# Validate a manifest entry before it is used to touch the target. The manifest lives in
+# the target tree and may come from an untrusted clone, so an entry must be a relative
+# path under a known install prefix, contain no ".." segment, and resolve inside $1.
+manifest_entry_is_safe() {
+  local base="$1"
+  local rel="$2"
+  local resolved_base resolved
+
+  case "$rel" in
+    /*) return 1 ;;
+  esac
+  case "/$rel/" in
+    */../*) return 1 ;;
+  esac
+  case "$rel" in
+    .claude/skills/*|.cursor/rules/*|.windsurfrules/*|.clinerules/*) ;;
+    .github/copilot-instructions.md|AGENTS.md) ;;
+    *) return 1 ;;
+  esac
+
+  resolved_base=$(realpath -m -- "$base")
+  resolved=$(realpath -m -- "$base/$rel")
+  case "$resolved" in
+    "$resolved_base"/*) return 0 ;;
+  esac
+  return 1
+}
+
 # Handle uninstall mode
 if [ "$UNINSTALL" = true ]; then
   if [ -z "$UNINSTALL_PATH" ]; then
@@ -268,6 +296,10 @@ if [ "$UNINSTALL" = true ]; then
   # Read manifest and remove each file
   while IFS= read -r line; do
     if [ -n "$line" ]; then
+      if ! manifest_entry_is_safe "$UNINSTALL_PATH" "$line"; then
+        echo "Warning: Rejected unsafe manifest entry, skipping: $line" >&2
+        continue
+      fi
       FILE_PATH="$UNINSTALL_PATH/$line"
       if [ -e "$FILE_PATH" ]; then
         if [ "$DRY_RUN" = true ]; then
@@ -600,6 +632,10 @@ if [ "$UPGRADE" = true ]; then
   printf '%b\n' "$(cat "$MANIFEST_FILE")" | sed '/^$/d' | awk '!seen[$0]++' > "$MANIFEST_ENTRIES"
 
   while IFS= read -r rel; do
+    if ! manifest_entry_is_safe "$UPGRADE_PATH" "$rel"; then
+      echo "Warning: Rejected unsafe manifest entry, skipping: $rel" >&2
+      continue
+    fi
     upgrade_entry "$rel"
   done < "$MANIFEST_ENTRIES"
 

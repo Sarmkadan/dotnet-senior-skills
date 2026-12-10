@@ -297,4 +297,36 @@ if ! grep -qxF "$new_skill_rel" "$upgrade_manifest"; then
   error "manifest does not list the newly installed skill file"
 fi
 
+# ---------------------------------------------------------------------------
+# 13. Manifest traversal – entries with ".." must not reach files outside the target
+# ---------------------------------------------------------------------------
+
+echo "=== Test 13: --uninstall and --upgrade reject manifest entries that traverse out of the target ==="
+traversal_target="$test_tmp_root/traversal-target"
+mkdir -p "$traversal_target/.git"
+run_logged "$SRC/install.sh" --tools claude --only ef "$traversal_target"
+
+traversal_manifest="$traversal_target/.claude/skills/.dotnet-senior-skills-manifest"
+outside_file="$test_tmp_root/outside-victim.txt"
+echo "keep me outside" > "$outside_file"
+echo ".claude/skills/../../../outside-victim.txt" >> "$traversal_manifest"
+
+run_logged "$SRC/install.sh" --uninstall "$traversal_target"
+if [[ ! -f "$outside_file" ]]; then
+  error "--uninstall removed a file outside the target via a traversal manifest entry"
+fi
+if [[ "$(cat "$outside_file")" != "keep me outside" ]]; then
+  error "--uninstall modified a file outside the target via a traversal manifest entry"
+fi
+
+# Same check for --upgrade: re-plant the entry in a fresh install and upgrade it.
+upgrade_traversal_target="$test_tmp_root/upgrade-traversal-target"
+mkdir -p "$upgrade_traversal_target/.git"
+run_logged "$SRC/install.sh" --tools claude --only ef "$upgrade_traversal_target"
+echo ".claude/skills/../../../outside-victim.txt" >> "$upgrade_traversal_target/.claude/skills/.dotnet-senior-skills-manifest"
+run_logged "$SRC/install.sh" --upgrade "$upgrade_traversal_target" --force
+if [[ "$(cat "$outside_file")" != "keep me outside" ]]; then
+  error "--upgrade modified a file outside the target via a traversal manifest entry"
+fi
+
 echo "All tests passed."
