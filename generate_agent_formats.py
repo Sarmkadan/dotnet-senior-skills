@@ -106,8 +106,12 @@ def load_skills(skills_dir: Path) -> list[SkillModel]:
 
 def category_for(skill_name: str) -> str:
     """Return the AGENTS.md category for a skill directory name."""
-    prefix = skill_name.split("-")[0]
-    return CATEGORY_MAP.get(prefix, prefix.title())
+    # Handle multi-segment prefixes
+    for prefix in CATEGORY_MAP:
+        if skill_name.startswith(prefix):
+            return CATEGORY_MAP[prefix]
+    # Default to first segment if no match
+    return skill_name.split("-")[0].title()
 
 
 def render_agents_md(skills: list[SkillModel]) -> str:
@@ -118,11 +122,26 @@ def render_agents_md(skills: list[SkillModel]) -> str:
         "Condensed rules for this codebase. Full versions with rationale and examples live in `skills/`.",
         "",
     ]
+
+    # Group skills by category
+    categories: dict[str, list[SkillModel]] = {}
     for skill in skills:
         category = category_for(skill["skill_name"])
-        if f"## {category}" not in "\n".join(lines):
-            lines.extend(("", f"## {category}", ""))
-        lines.append(skill["rules"])
+        if category not in categories:
+            categories[category] = []
+        categories[category].append(skill)
+
+    # Render each category with its skills
+    for category, category_skills in sorted(categories.items()):
+        lines.append(f"## {category}")
+        lines.append("")
+
+        for skill in category_skills:
+            # Demote rules headings by one level
+            skill_rules = skill["rules"].replace("## ", "### ")
+            lines.append(skill_rules)
+            lines.append("")
+
     return "\n".join(lines)
 
 
