@@ -32,17 +32,15 @@ cat > "$temp_table" << 'EOF'
 EOF
 
 
-# Find all SKILL.md files and process them
-skill_files=$(find "$SKILLS_DIR" -name "SKILL.md" -type f | sort)
-
-if [ -z "$skill_files" ]; then
+if ! find "$SKILLS_DIR" -name "SKILL.md" -type f -print -quit | grep -q .; then
   echo "ERROR: No SKILL.md files found in $SKILLS_DIR" >&2
   rm -f "$temp_table"
   exit 1
 fi
 
-# Process each skill file
-for skill_file in $skill_files; do
+# Process each skill file. NUL-delimited so paths with spaces survive word splitting.
+# The loop runs in a pipeline subshell: its 'exit 1' fails the pipeline, and set -e stops the script.
+find "$SKILLS_DIR" -name "SKILL.md" -type f -print0 | sort -z | while IFS= read -r -d '' skill_file; do
   # Extract frontmatter
   if ! grep -q "^name:" "$skill_file"; then
     echo "ERROR: Missing 'name:' field in $skill_file" >&2
@@ -77,7 +75,7 @@ for skill_file in $skill_files; do
   fi
 
   # Escape pipe characters in description for markdown table
-  description_escaped=$(echo "$description" | sed 's/|/\\\\|/g')
+  description_escaped=$(echo "$description" | sed 's/|/\\|/g')
 
 
   # Get relative path for link
@@ -88,48 +86,35 @@ for skill_file in $skill_files; do
   echo "| [$name](skills/$rel_path/SKILL.md) | $description_escaped |" >> "$temp_table"
 done
 
-# Check if we need to update README
-# Extract the current table from README (between ## Skills and ## Sample rules)
-current_table=$(mktemp)
-sed -n '/^## Skills$/,/^## Sample rules$/p' "$README_FILE" | head -n -1 > "$current_table"
+# Build the complete new README, then compare it with the current one.
+# Comparing whole files (not an extracted range) keeps a second run a no-op for every layout.
+new_readme=$(mktemp)
+skills_line=$(grep -n '^## Skills[[:space:]]*$' "$README_FILE" | head -n 1 | cut -d: -f1 || true)
 
-if cmp -s "$temp_table" "$current_table"; then
-  echo "README table is up to date"
-  rm -f "$temp_table" "$current_table"
-  exit 0
+if [ -z "$skills_line" ]; then
+  # No "## Skills" heading: append the section at the end
+  cat "$README_FILE" > "$new_readme"
+  echo "" >> "$new_readme"
+  cat "$temp_table" >> "$new_readme"
 else
-  echo "Updating README table..."
-
-  # Create new README with updated table
-  temp_readme=$(mktemp)
-
-  # Check if markers exist in README
-  if grep -q "^## Skills$" "$README_FILE" && grep -q "^## Sample rules$" "$README_FILE"; then
-    # Markers exist: replace the table between them
-    sed -n '1,/^## Skills[[:space:]]*$/p' "$README_FILE" | head -n -1 > "$temp_readme"
-    cat "$temp_table" >> "$temp_readme"
-    sed -n '/^## Sample rules$/,$p' "$README_FILE" >> "$temp_readme"
-  else
-    # Markers don't exist: insert the table after "## Skills" header
-    skills_line=$(grep -n "^## Skills$" "$README_FILE" | cut -d: -f1)
-
-    if [ -n "$skills_line" ]; then
-      # Insert table after "## Skills" header
-      head -n "$skills_line" "$README_FILE" > "$temp_readme"
-      cat "$temp_table" >> "$temp_readme"
-      tail -n +$((skills_line + 1)) "$README_FILE" >> "$temp_readme"
-    else
-      # If no "## Skills" found, append at the end
-      cat "$README_FILE" > "$temp_readme"
-      echo "" >> "$temp_readme"
-      cat "$temp_table" >> "$temp_readme"
-    fi
+  # Replace the section from the heading up to the next "## " heading (or EOF).
+  # The table heading itself comes from $temp_table, so it is never duplicated.
+  next_line=$(awk -v start="$skills_line" 'NR > start && /^## / { print NR; exit }' "$README_FILE")
+  head -n $((skills_line - 1)) "$README_FILE" > "$new_readme"
+  cat "$temp_table" >> "$new_readme"
+  if [ -n "$next_line" ]; then
+    tail -n +"$next_line" "$README_FILE" >> "$new_readme"
   fi
+fi
 
-  # Replace README with new version
-  mv "$temp_readme" "$README_FILE"
-
-  echo "✓ README table updated successfully"
-  rm -f "$temp_table" "$current_table"
+if cmp -s "$new_readme" "$README_FILE"; then
+  echo "README table is up to date"
+  rm -f "$temp_table" "$new_readme"
   exit 0
 fi
+
+echo "Updating README table..."
+mv "$new_readme" "$README_FILE"
+echo "✓ README table updated successfully"
+rm -f "$temp_table"
+exit 0
