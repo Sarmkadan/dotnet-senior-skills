@@ -382,4 +382,117 @@ if grep -qx '.claude/skills/user-notes.txt' "$force_manifest"; then
 fi
 assert_eq "keep me" "$(cat "$force_target/.claude/skills/user-notes.txt")" "--force kept the user-authored file"
 
+# ---------------------------------------------------------------------------
+# 16–21. Tool, category and dry-run filters – exact file sets per fresh target
+# ---------------------------------------------------------------------------
+
+# Regular files under a target as sorted relative paths. Manifest and hash
+# bookkeeping files are excluded: every run that records files writes them to
+# .claude/skills, even when Claude skills were not requested.
+list_target_files() {
+  (cd "$1" && find . -type f -not -name '.dotnet-senior-skills-*' -not -path './.git/*' \
+    | sed 's|^\./||' | sort)
+}
+
+# Source files as they should appear in a target.
+expected_skill_files() {
+  (cd "$SRC" && find skills -type f | sed 's|^skills/|.claude/skills/|' | sort)
+}
+expected_cursor_files() {
+  (cd "$SRC" && find .cursor/rules -maxdepth 1 -type f -name '*.mdc' | sort)
+}
+
+assert_non_empty() {
+  local value="$1"
+  local msg="$2"
+  if [[ -z "$value" ]]; then
+    error "$msg: expected list is empty, check the test setup"
+  fi
+}
+
+echo "=== Test 16: --tools cursor installs only .cursor/rules ==="
+tools_cursor_target="$test_tmp_root/tools-cursor"
+mkdir -p "$tools_cursor_target/.git"
+run_logged "$SRC/install.sh" --tools cursor "$tools_cursor_target"
+expected=$(expected_cursor_files)
+assert_non_empty "$expected" "--tools cursor"
+assert_eq "$expected" "$(list_target_files "$tools_cursor_target")" \
+  "--tools cursor installed file set (no skills, no copilot file)"
+
+echo "=== Test 17: --tools claude,copilot installs only skills and the copilot file ==="
+tools_pair_target="$test_tmp_root/tools-claude-copilot"
+mkdir -p "$tools_pair_target/.git"
+run_logged "$SRC/install.sh" --tools claude,copilot "$tools_pair_target"
+expected=$( { expected_skill_files; echo ".github/copilot-instructions.md"; } | sort)
+assert_non_empty "$expected" "--tools claude,copilot"
+assert_eq "$expected" "$(list_target_files "$tools_pair_target")" \
+  "--tools claude,copilot installed file set (no cursor rules)"
+
+echo "=== Test 18: --only ef installs only ef-core-* skills and their .mdc rules ==="
+only_tools_target="$test_tmp_root/only-ef-tools"
+mkdir -p "$only_tools_target/.git"
+run_logged "$SRC/install.sh" --tools claude,cursor --only ef "$only_tools_target"
+expected=$( { expected_skill_files | grep -E '^\.claude/skills/ef-core-'; \
+  expected_cursor_files | grep -E '^\.cursor/rules/ef-core-'; } | sort)
+assert_eq 6 "$(echo "$expected" | wc -l)" "--only ef expected file count"
+assert_eq "$expected" "$(list_target_files "$only_tools_target")" \
+  "--only ef installed file set"
+
+echo "=== Test 19: --skip ef excludes ef-core-* skills and their .mdc rules ==="
+skip_tools_target="$test_tmp_root/skip-ef-tools"
+mkdir -p "$skip_tools_target/.git"
+run_logged "$SRC/install.sh" --tools claude,cursor --skip ef "$skip_tools_target"
+expected=$( { expected_skill_files | grep -vE '^\.claude/skills/ef-core-'; \
+  expected_cursor_files | grep -vE '^\.cursor/rules/ef-core-'; } | sort)
+assert_non_empty "$expected" "--skip ef"
+assert_eq "$expected" "$(list_target_files "$skip_tools_target")" \
+  "--skip ef installed file set"
+
+echo "=== Test 20: --only and --skip together are rejected with a message ==="
+conflict_target="$test_tmp_root/only-skip-message"
+mkdir -p "$conflict_target/.git"
+conflict_log="$test_tmp_root/only-skip-message.log"
+code=0
+"$SRC/install.sh" --tools claude --only ef --skip ef "$conflict_target" > "$conflict_log" 2>&1 || code=$?
+assert_eq 1 "$code" "--only ef --skip ef exit code"
+if ! grep -q 'Cannot use both --only and --skip' "$conflict_log"; then
+  error "--only with --skip did not report the mutual-exclusion error"
+fi
+assert_eq "" "$(list_target_files "$conflict_target")" "--only with --skip wrote no files"
+
+echo "=== Test 21: --dry-run on a fresh target creates nothing and writes no manifest ==="
+dry_target="$test_tmp_root/dry-run-fresh"
+mkdir -p "$dry_target/.git"
+run_logged "$SRC/install.sh" --tools claude,cursor --dry-run "$dry_target"
+dry_log="$test_tmp_root/last-run.log"
+assert_eq "" "$(find "$dry_target" -mindepth 1 -not -path "$dry_target/.git" -not -path "$dry_target/.git/*")" \
+  "--dry-run left paths in the fresh target"
+if [[ -e "$dry_target/.claude/skills/.dotnet-senior-skills-manifest" ]]; then
+  error "--dry-run wrote the installation manifest"
+fi
+if [[ -e "$dry_target/.claude/skills/.dotnet-senior-skills-hashes" ]]; then
+  error "--dry-run wrote the baseline hashes"
+fi
+if ! grep -q '\[dry-run\] copy .*async-await-pitfalls/SKILL.md' "$dry_log"; then
+  error "--dry-run did not report the planned skill copies"
+fi
+if grep -q 'too many arguments' "$dry_log"; then
+  error "--dry-run printed a shell error in the summary"
+fi
+
+echo "=== Test 22: --dry-run --force over an existing install changes nothing ==="
+dry_existing_target="$test_tmp_root/dry-run-existing"
+mkdir -p "$dry_existing_target/.git"
+run_logged "$SRC/install.sh" --tools claude,cursor "$dry_existing_target"
+echo "<!-- dry-run local edit -->" >> "$dry_existing_target/.claude/skills/async-await-pitfalls/SKILL.md"
+hashes_before_dry=$(find "$dry_existing_target" -type f -not -path "$dry_existing_target/.git/*" -exec sha256sum {} + | sort)
+
+run_logged "$SRC/install.sh" --tools claude,cursor --force --dry-run "$dry_existing_target"
+assert_eq "$hashes_before_dry" \
+  "$(find "$dry_existing_target" -type f -not -path "$dry_existing_target/.git/*" -exec sha256sum {} + | sort)" \
+  "--dry-run --force changed files in an existing install"
+if ! grep -q '\[dry-run\] overwrite .*async-await-pitfalls/SKILL.md' "$test_tmp_root/last-run.log"; then
+  error "--dry-run --force did not report the planned overwrite"
+fi
+
 echo "All tests passed."

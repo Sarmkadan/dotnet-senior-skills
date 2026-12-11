@@ -780,7 +780,7 @@ skill_dest="$TARGET/.claude/skills/$skill_name"
   done
 
   # Count installed skill files
-  SKILLS_INSTALLED=$(find "$TARGET/.claude/skills" -type f 2>/dev/null | wc -l || echo 0)
+  SKILLS_INSTALLED=$(find "$TARGET/.claude/skills" -type f 2>/dev/null | wc -l || true)
 else
   echo "Error: Source skills directory not found: $SRC/skills" >&2
   exit 1
