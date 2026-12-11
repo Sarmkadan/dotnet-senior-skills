@@ -12,9 +12,19 @@ import shutil
 from pathlib import Path
 
 
+def has_continuation_line(frontmatter: str, key: str) -> bool:
+    """Return True when the line after `key:` is indented, i.e. the value continues onto more lines."""
+    lines = frontmatter.split('\n')
+    for index, line in enumerate(lines):
+        if ':' in line and line.split(':', 1)[0].strip() == key:
+            following = lines[index + 1] if index + 1 < len(lines) else ''
+            return following[:1] in (' ', '\t') and following.strip() != ''
+    return False
+
+
 def validate_frontmatter(skill_file: Path) -> bool:
     """Validate skill frontmatter has required fields."""
-    content = skill_file.read_text(encoding='utf-8')
+    content = skill_file.read_text(encoding='utf-8').replace('\r\n', '\n')
 
     # Check for frontmatter markers
     if not content.startswith('---'):
@@ -28,6 +38,11 @@ def validate_frontmatter(skill_file: Path) -> bool:
         return False
 
     frontmatter = frontmatter_match.group(1)
+
+    # Description must be one line: the README generator reads only that line
+    if has_continuation_line(frontmatter, 'description'):
+        print(f"ERROR: 'description' must be a single line (value continues on the next line) in {skill_file}")
+        return False
 
     # Parse key-value pairs
     fields = {}
@@ -45,6 +60,11 @@ def validate_frontmatter(skill_file: Path) -> bool:
         if not fields[field]:
             print(f"ERROR: Empty '{field}' field in {skill_file}")
             return False
+
+    # The skill name must match its directory (generated output is named after the directory)
+    if fields['name'] != skill_file.parent.name:
+        print(f"ERROR: Skill name '{fields['name']}' does not match directory '{skill_file.parent.name}' in {skill_file}")
+        return False
 
     # Check for optional metadata (version and source-commit)
     if 'version' not in fields:

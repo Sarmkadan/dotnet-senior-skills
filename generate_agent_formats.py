@@ -47,7 +47,7 @@ CATEGORY_MAP: dict[str, str] = {
 
 def parse_frontmatter(content: str) -> dict[str, str] | None:
     """Parse the simple key-value frontmatter used by skill files."""
-    match = re.match(r"---\n(.*?)---", content, re.DOTALL)
+    match = re.match(r"---\n(.*?)---", content.replace("\r\n", "\n"), re.DOTALL)
     if match is None:
         return None
 
@@ -85,7 +85,7 @@ def build_skill_model(
 
 def read_skill(skill_file: Path) -> SkillModel | None:
     """Read and parse one skill file, warning when frontmatter is absent."""
-    content = skill_file.read_text(encoding="utf-8")
+    content = skill_file.read_text(encoding="utf-8").replace("\r\n", "\n")
     frontmatter = parse_frontmatter(content)
     if frontmatter is None:
         print(f"WARNING: Missing or malformed frontmatter in {skill_file}; using defaults")
