@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Usage: ./install.sh [--tools TOOLS] [--only CATEGORIES] [--skip CATEGORIES] [--force] [--dry-run] [--uninstall /path] [--upgrade /path] <target-project-dir>
+# Usage: ./install.sh [--tools TOOLS] [--only CATEGORIES] [--skip CATEGORIES] [--list-categories] [--force] [--dry-run] [--uninstall /path] [--upgrade /path] <target-project-dir>
 # Installs Claude Code skills, Cursor rules, and Copilot instructions into a target project.
 #
 # Options:
 # --tools TOOLS Comma-separated list of tool formats to install (claude,cursor,copilot,agents,windsurf,cline). Default: all detected tools
-# --only CATEGORIES Comma-separated list of skill categories to install (e.g., ef,async,globalization)
-# --skip CATEGORIES Comma-separated list of skill categories to skip (e.g., ef,globalization)
+# --only CATEGORIES Comma-separated list of skill categories to install (e.g., ef,async,di). Unknown names are an error.
+# --skip CATEGORIES Comma-separated list of skill categories to skip (e.g., ef,globalization). Unknown names are an error.
+# --list-categories Print the valid category names (derived from skills/) and exit
 # --force Overwrite existing files without prompting
 # --dry-run Perform detection and checks, then print file operations without changing the target
 # --uninstall /path Remove files previously installed by this installer
@@ -27,6 +28,7 @@ TOOLS=""
 ONLY_CATEGORIES=""
 SKIP_CATEGORIES=""
 DRY_RUN=false
+LIST_CATEGORIES=false
 
 # --- Source directory ---
 SRC="$(cd "$(dirname "$0")" && pwd)"
@@ -48,6 +50,54 @@ extract_category() {
 
   # Normalize to lowercase
   echo "$category" | tr '[:upper:]' '[:lower:]'
+}
+
+# Short names accepted by --only/--skip that differ from the category a skill directory yields.
+# Keep in step with the CATEGORY_MAP keys in generate_agent_formats.py.
+category_alias() {
+  case "$1" in
+    di) echo "dependency" ;;
+    ef-core) echo "ef" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# Distinct category names derived from the skills/ directory names, one per line.
+list_skill_categories() {
+  local skill_dir
+  for skill_dir in "$SRC/skills"/*/; do
+    if [ -d "$skill_dir" ]; then
+      extract_category "$skill_dir"
+    fi
+  done | sort -u
+}
+
+# Validate a --only/--skip value and store it in RESOLVED_CATEGORIES as canonical category
+# names. Exits 1 listing the valid categories if any name matches none, so a typo cannot
+# silently install zero files.
+resolve_category_filter() {
+  local option="$1"
+  local value="$2"
+  local valid name canonical
+
+  valid=$(list_skill_categories)
+  RESOLVED_CATEGORIES=""
+  for name in $(echo "$value" | tr ',' ' '); do
+    canonical=$(category_alias "$name")
+    if ! grep -qxF -- "$canonical" <<< "$valid"; then
+      echo "Error: Unknown category for $option: $name" >&2
+      echo "Valid categories: $(paste -sd, - <<< "$valid")" >&2
+      echo "Aliases: di=dependency, ef-core=ef" >&2
+      exit 1
+    fi
+    RESOLVED_CATEGORIES="${RESOLVED_CATEGORIES:+$RESOLVED_CATEGORIES,}$canonical"
+  done
+
+  if [ -z "$RESOLVED_CATEGORIES" ]; then
+    echo "Error: $option requires at least one category" >&2
+    echo "Valid categories: $(paste -sd, - <<< "$valid")" >&2
+    exit 1
+  fi
 }
 
 # Check if a category should be included based on --only and --skip filters
@@ -120,6 +170,10 @@ while [ $# -gt 0 ]; do
         exit 1
       fi
       ;;
+    --list-categories)
+      LIST_CATEGORIES=true
+      shift
+      ;;
     --force)
       FORCE=true
       shift
@@ -154,7 +208,7 @@ while [ $# -gt 0 ]; do
       ;;
     --*)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--tools TOOLS] [--only CATEGORIES] [--skip CATEGORIES] [--force] [--dry-run] [--uninstall /path] [--upgrade /path] <target-project-dir>" >&2
+      echo "Usage: $0 [--tools TOOLS] [--only CATEGORIES] [--skip CATEGORIES] [--list-categories] [--force] [--dry-run] [--uninstall /path] [--upgrade /path] <target-project-dir>" >&2
       exit 1
       ;;
     *)
@@ -168,6 +222,12 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+# --- List categories (no target needed) ---
+if [ "$LIST_CATEGORIES" = true ]; then
+  list_skill_categories
+  exit 0
+fi
 
 # --- Tool detection and validation ---
 # Auto-detect tools if --tools flag is not provided
@@ -239,13 +299,17 @@ if [ -n "$ONLY_CATEGORIES" ] && [ -n "$SKIP_CATEGORIES" ]; then
   exit 1
 fi
 
-# Normalize categories to lowercase
+# Normalize categories to lowercase, then map aliases and reject unknown names
 if [ -n "$ONLY_CATEGORIES" ]; then
   ONLY_CATEGORIES=$(echo "$ONLY_CATEGORIES" | tr '[:upper:]' '[:lower:]')
+  resolve_category_filter --only "$ONLY_CATEGORIES"
+  ONLY_CATEGORIES="$RESOLVED_CATEGORIES"
 fi
 
 if [ -n "$SKIP_CATEGORIES" ]; then
   SKIP_CATEGORIES=$(echo "$SKIP_CATEGORIES" | tr '[:upper:]' '[:lower:]')
+  resolve_category_filter --skip "$SKIP_CATEGORIES"
+  SKIP_CATEGORIES="$RESOLVED_CATEGORIES"
 fi
 
 # Validate a manifest entry before it is used to touch the target. The manifest lives in

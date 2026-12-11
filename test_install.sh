@@ -495,4 +495,49 @@ if ! grep -q '\[dry-run\] overwrite .*async-await-pitfalls/SKILL.md' "$test_tmp_
   error "--dry-run --force did not report the planned overwrite"
 fi
 
+echo "=== Test 23: --only di (alias) installs dependency-injection-lifetimes skill and rule ==="
+only_di_target="$test_tmp_root/only-di"
+mkdir -p "$only_di_target/.git"
+run_logged "$SRC/install.sh" --tools claude,cursor --only di "$only_di_target"
+expected=$( { expected_skill_files | grep -E '^\.claude/skills/dependency-injection-lifetimes/'; \
+  expected_cursor_files | grep -E '^\.cursor/rules/dependency-injection-lifetimes\.mdc$'; } | sort)
+assert_non_empty "$expected" "--only di"
+assert_eq "$expected" "$(list_target_files "$only_di_target")" \
+  "--only di installed file set"
+
+echo "=== Test 24: unknown --only category fails, lists valid categories, writes nothing ==="
+unknown_target="$test_tmp_root/only-unknown"
+mkdir -p "$unknown_target/.git"
+unknown_log="$test_tmp_root/only-unknown.log"
+code=0
+"$SRC/install.sh" --tools claude --only nosuchcategory "$unknown_target" > "$unknown_log" 2>&1 || code=$?
+assert_eq 1 "$code" "--only nosuchcategory exit code"
+if ! grep -q 'Unknown category for --only: nosuchcategory' "$unknown_log"; then
+  error "--only with an unknown category did not report it"
+fi
+if ! grep -q 'Valid categories: .*dependency' "$unknown_log"; then
+  error "--only with an unknown category did not list the valid categories"
+fi
+assert_eq "" "$(list_target_files "$unknown_target")" "--only unknown wrote no files"
+
+echo "=== Test 25: --skip with an unknown category also fails before writing ==="
+unknown_skip_target="$test_tmp_root/skip-unknown"
+mkdir -p "$unknown_skip_target/.git"
+code=0
+"$SRC/install.sh" --tools claude --skip nosuchcategory "$unknown_skip_target" > /dev/null 2>&1 || code=$?
+assert_eq 1 "$code" "--skip nosuchcategory exit code"
+assert_eq "" "$(list_target_files "$unknown_skip_target")" "--skip unknown wrote no files"
+
+echo "=== Test 26: --list-categories prints canonical categories and needs no target ==="
+list_log="$test_tmp_root/list-categories.log"
+run_logged "$SRC/install.sh" --list-categories
+cp "$test_tmp_root/last-run.log" "$list_log"
+assert_eq "dependency" "$(grep -x 'dependency' "$list_log")" "--list-categories includes dependency"
+if grep -qx 'di' "$list_log"; then
+  error "--list-categories printed the alias di instead of the category"
+fi
+expected_categories=$(cd "$SRC" && find skills -mindepth 1 -maxdepth 1 -type d -printf '%f\n' \
+  | cut -d- -f1 | sort -u)
+assert_eq "$expected_categories" "$(cat "$list_log")" "--list-categories output"
+
 echo "All tests passed."
