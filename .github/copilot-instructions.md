@@ -59,6 +59,16 @@ Condensed rules for this codebase. Full versions with rationale and examples liv
 - Never mock `DbSet`/DbContext and avoid the InMemory provider - mock a repository interface you own, or test against the real database.
 - Assert outcomes over interactions; builders over copy-pasted setup; inject `TimeProvider` for determinism. Bug fixes ship with the regression test that fails without the fix.
 
+## Testing anti-patterns
+
+- Never assert that a mock method was called (`Verify(r => r.SaveChangesAsync(...))`) as the test's outcome; assert the state change through a fake you own.
+- No `Task.Delay` as synchronization in tests; await a completion signal (`TaskCompletionSource`, channel drain, `WaitForProcessingCompleteAsync`). Flaky tests are P1: quarantine within a day, fix or delete within a sprint.
+- Tests are `async Task`, never `async void` and never `.Result`/`.Wait()` (deadlock risk). Flow the test's `CancellationToken` into every resilience and HTTP call.
+- Do not test private methods via reflection; test through a public seam or extract the behavior into its own class.
+- Test outcomes under concurrency (all 100 orders processed), not lock mechanics. Background services: start, wait on a signal, stop with a timeout.
+- HTTP clients in tests come from `IHttpClientFactory` (`AddHttpClient<T>` with a fake handler), never `new HttpClient(handler)` per test.
+- One behavior per test, named for the outcome (`UpdateOrder_WhenAlreadyCancelled_ReturnsConflict`); no loops or `if` inside tests (use `[Theory]`); setup through builders or object mothers.
+
 ## Performance
 
 - Optimize only profiled hot paths; eliminate I/O (N+1, missing cache) before shaving allocations.
@@ -71,6 +81,15 @@ Condensed rules for this codebase. Full versions with rationale and examples liv
 - Raw SQL only via `FromSql`/interpolated parameter forms or explicit parameters; identifiers via allowlist. `FromSqlRaw` with concatenation is rejected.
 - No `BinaryFormatter`; no polymorphic deserialization driven by type names in untrusted input. Uploads: allowlist content, server-generated names, never trust client paths.
 - Passwords only through Identity/`PasswordHasher<T>`. No tokens/passwords in logs.
+
+## Input validation
+
+- Validate every route, query, header, and body value at the boundary (controller, minimal API, consumer) before use; `[Range]`/FluentValidation/DataAnnotations, and reject early.
+- Never bind `[FromBody]` to an EF entity (mass assignment). Use request DTOs with only client-settable fields and map explicitly; server-owned fields (`Id`, `CreatedAt`, `Role`) are set in code.
+- Every paginated endpoint validates `pageSize`/`pageNumber` and caps `pageSize` (typically 100-500); return a `PagedResult<T>` with total count. No unbounded lists.
+- Sort columns, filter identifiers, and ORDER BY directions come from an allowlist (`HashSet` with `OrdinalIgnoreCase`); they cannot be parameterized.
+- Uploads: allowlist extension and content type, enforce a size maximum, check magic numbers, store under a server-generated name.
+- User input never builds file paths, process arguments, or dynamic SQL without an allowlist (`../` traversal). Reject with `BadRequest`, not by sanitizing silently.
 
 ## Time
 

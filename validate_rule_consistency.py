@@ -162,6 +162,16 @@ def extract_copilot_section(skill_name: str) -> RuleFormat:
     return RuleFormat("copilot", virtual_content)
 
 
+def find_skills_without_mdc(skills_root: Path = Path("skills"),
+                            rules_dir: Path = Path(".cursor/rules")) -> List[str]:
+    """Return names of skill directories that have no matching .cursor/rules/<name>.mdc."""
+    missing = []
+    for skill_dir in sorted(p for p in skills_root.iterdir() if (p / "SKILL.md").is_file()):
+        if not (rules_dir / f"{skill_dir.name}.mdc").is_file():
+            missing.append(skill_dir.name)
+    return missing
+
+
 def validate_skill(skill_name: str) -> Dict:
     """Validate consistency of a single skill across all three formats."""
     results = {
@@ -352,6 +362,16 @@ def main():
             print_reconciliation_help(results)
         else:
             logger.info(f" ✓ No consistency issues detected")
+
+    logger.info(f"\nChecking .mdc coverage for every skill directory")
+    logger.info("-" * 80)
+    missing_mdc = find_skills_without_mdc()
+    for skill_name in missing_mdc:
+        logger.warning(f" ⚠️ skills/{skill_name}/ has no .cursor/rules/{skill_name}.mdc")
+    if missing_mdc:
+        issues_found += len(missing_mdc)
+    else:
+        logger.info(" ✓ Every skill directory has a matching .mdc file")
 
     logger.info("")
     logger.info("=" * 80)

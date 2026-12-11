@@ -1,0 +1,413 @@
+---
+description: Review .NET test code for anti-patterns - mocking DbContext, asserting implementation details, Task.Delay timing, missing cancellation tokens, async void tests, sync-over-async, private-method tests, lock-testing, and missing test builders. Use when reviewing test PRs or designing test suites.
+globs: **/*Tests*/**/*.cs,**/*Test*.cs
+alwaysApply: false
+---
+
+# Testing Anti-patterns (.NET)
+
+## Mocking DbContext is a smell
+
+Mocking `DbSet`/`DbContext` tests LINQ-to-Objects, not SQL translation. The EF Core InMemory provider has the same flaw: no relational behavior, no constraints, no real transactions.
+
+**Preference order:**
+1. **Testcontainers** with the production engine; cleanup via `Respawn` or transactions.
+2. **SQLite in-memory** only if the model is compatible and speed truly blocks you; keep a Testcontainers suite for critical queries.
+3. Mock a **repository interface you define** - never the DbContext.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: re-implementing the ORM in Moq
+var mockSet = new Mock<DbSet<Order>>();
+mockSet.As<IQueryable<Order>>().Setup(m => m.Provider).Returns(orders.Provider);
+mockSet.As<IQueryable<Order>>().Setup(m => m.Expression).Returns(orders.Expression);
+mockSet.As<IQueryable<Order>>().Setup(m => m.GetEnumerator()).Returns(orders.GetEnumerator());
+var mockCtx = new Mock<ApplicationDbContext>();
+mockCtx.Setup(c => c.Orders).Returns(mockSet.Object);
+```
+
+```csharp
+// RIGHT: repository abstraction you control
+public interface IOrderRepository
+{
+    Task<Order?> GetByIdAsync(int id, CancellationToken ct = default);
+    Task AddAsync(Order order, CancellationToken ct = default);
+    Task SaveChangesAsync(CancellationToken ct = default);
+}
+
+public class FakeOrderRepository : IOrderRepository
+{
+    private readonly List<Order> _orders = [];
+    public Task<Order?> GetByIdAsync(int id, CancellationToken ct) =>
+        Task.FromResult(_orders.FirstOrDefault(o => o.Id == id));
+    public Task AddAsync(Order order, CancellationToken ct)
+    {
+        _orders.Add(order);
+        return Task.CompletedTask;
+    }
+    public Task SaveChangesAsync(CancellationToken ct) => Task.CompletedTask;
+}
+```
+
+## Asserting implementation details
+
+Verifying that a mock method was called couples the test to the implementation. Assert the state change instead.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: testing the mock, not the behavior
+[Fact]
+public void UpdateOrder_WhenCalled_CallsSaveChangesOnMock()
+{
+    var mockRepo = new Mock<IOrderRepository>();
+    var service = new OrderService(mockRepo.Object);
+    service.UpdateOrder(1, "New status");
+    mockRepo.Verify(r => r.SaveChangesAsync(default), Times.Once); // brittle
+}
+```
+
+```csharp
+// CORRECT: assert the outcome
+[Fact]
+public async Task UpdateOrder_WhenCalled_UpdatesOrderStatus()
+{
+    var repo = new FakeOrderRepository();
+    await repo.AddAsync(new Order { Id = 1, Status = OrderStatus.Pending }, default);
+    var service = new OrderService(repo);
+
+    await service.UpdateOrder(1, OrderStatus.Processing, default);
+
+    var updated = await repo.GetByIdAsync(1, default);
+    updated!.Status.Should().Be(OrderStatus.Processing);
+}
+```
+
+## Task.Delay timing tests are flaky
+
+Fixed delays are environment-dependent: they pass locally and fail on slow CI runners. Wait on the actual condition or a completion signal.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: arbitrary 100ms
+[Fact]
+public async Task ProcessQueue_WhenCalled_ProcessesAfterDelay()
+{
+    var queue = new BackgroundQueue();
+    queue.Enqueue("item");
+    await Task.Delay(100); // arbitrary
+    queue.Count.Should().Be(0);
+}
+```
+
+```csharp
+// CORRECT: expose a completion signal
+public class BackgroundQueue
+{
+    private readonly Channel<string> _channel = Channel.CreateUnbounded<string>();
+    public int Count => _channel.Reader.Count;
+
+    public async Task ProcessAsync(CancellationToken ct)
+    {
+        await foreach (var item in _channel.Reader.ReadAllAsync(ct))
+        {
+            await ProcessItemAsync(item, ct);
+        }
+    }
+}
+
+[Fact]
+public async Task ProcessQueue_WhenCalled_ProcessesItem()
+{
+    var queue = new BackgroundQueue();
+    var processing = queue.ProcessAsync(default);
+    queue.Enqueue("item");
+    await queue.WaitForCompletionAsync(); // deterministic
+    queue.Count.Should().Be(0);
+}
+```
+
+## Missing cancellation tokens in resilience tests
+
+A test that passes `CancellationToken.None` through a retry pipeline never exercises cancellation. Flow the token as part of the contract.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: cancellation ignored
+await resilience.ExecuteAsync(async _ =>
+    await client.GetAsync("https://api.example.com/payments"),
+    CancellationToken.None);
+```
+
+```csharp
+// CORRECT: the caller's token reaches the send
+[Fact]
+public async Task MakePayment_WhenClientCancels_StopsRetrying()
+{
+    var handler = new MockHttpMessageHandler(HttpStatusCode.ServiceUnavailable);
+    var client = new HttpClient(handler);
+    var cts = new CancellationTokenSource();
+    var resilience = new ResiliencePipelineBuilder()
+        .AddRetry(new RetryStrategyOptions { MaxRetryAttempts = 100 })
+        .Build();
+
+    var task = resilience.ExecuteAsync(async ct =>
+        await client.GetAsync("https://api.example.com/payments", ct),
+        cts.Token);
+
+    cts.CancelAfter(TimeSpan.Zero);
+    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+}
+```
+
+See also: **[http-resilience-and-outbound-calls](skills/http-resilience-and-outbound-calls/SKILL.md)** for timeout and retry policy rules.
+
+## Testing async void and fire-and-forget
+
+`async void` exceptions are lost; the test cannot observe them or await the endpoint.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: async void, exception swallowed
+public class OrderController : ControllerBase
+{
+    [HttpPost("orders")]
+    public async void Post(OrderDto dto) => await _service.CreateOrderAsync(dto);
+}
+```
+
+```csharp
+// CORRECT: async Task, awaitable from the test
+[HttpPost("orders")]
+public async Task<IActionResult> Post(OrderDto dto)
+{
+    if (!ModelState.IsValid)
+        return BadRequest(ModelState);
+    await _service.CreateOrderAsync(dto, HttpContext.RequestAborted);
+    return Created(...);
+}
+```
+
+## Testing synchronous code with async
+
+`.Result` and `.Wait()` in tests can deadlock when the code needs the synchronization context. Make the test async.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: sync-over-async
+[Fact]
+public void GetOrder_WhenCalled_ReturnsOrder()
+{
+    var order = new OrderService(_repo).GetOrder(1).Result; // deadlock risk
+    Assert.NotNull(order);
+}
+```
+
+```csharp
+// CORRECT
+[Fact]
+public async Task GetOrder_WhenCalled_ReturnsOrder()
+{
+    var order = await new OrderService(_repo).GetOrderAsync(1, default);
+    order.Should().NotBeNull();
+}
+```
+
+## Testing private methods directly
+
+Private methods are implementation details. Test through a public seam, or extract a class if the behavior matters on its own.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: reflection into a private method
+[Fact]
+public void IsValid_WhenTotalPositive_ReturnsTrue()
+{
+    var method = typeof(OrderService).GetMethod("IsValid", BindingFlags.NonPublic | BindingFlags.Instance);
+    var result = (bool)method!.Invoke(new OrderService(), [new Order { Total = 100 }]); // brittle
+    Assert.True(result);
+}
+```
+
+```csharp
+// CORRECT: public behavior
+public class OrderService
+{
+    public Result ValidateOrder(Order order) =>
+        order.Total <= 0 ? Result.Fail("Total must be positive") : Result.Ok();
+}
+
+[Fact]
+public void ValidateOrder_WhenTotalZero_ReturnsFailure()
+{
+    var result = new OrderService().ValidateOrder(new Order { Total = 0 });
+    result.IsSuccess.Should().BeFalse();
+}
+```
+
+## Testing concurrency with locks instead of synchronization
+
+Asserting that a lock was taken proves nothing about correctness. Drive real concurrent work and assert the invariant.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: blocks on Task.WaitAll, counts the result only
+[Fact]
+public void ProcessOrdersConcurrently_WhenCalled_UsesLocks()
+{
+    var service = new ConcurrentOrderService();
+    var tasks = Enumerable.Range(1, 100).Select(i => Task.Run(() => service.ProcessOrder(i))).ToArray();
+    Task.WaitAll(tasks);
+    service.OrdersProcessedCount.Should().Be(100);
+}
+```
+
+```csharp
+// CORRECT: assert the invariant under real concurrency
+[Fact]
+public async Task ProcessOrdersConcurrently_WhenCalled_ProcessesAllOrders()
+{
+    var service = new ConcurrentOrderService();
+    var orders = Enumerable.Range(1, 100).Select(i => new Order { Id = i }).ToList();
+    await Task.WhenAll(orders.Select(o => service.ProcessOrderAsync(o, default)));
+    var processed = await service.GetProcessedOrdersAsync(default);
+    processed.Should().HaveCount(100);
+}
+```
+
+See also: **[concurrency-and-shared-state](skills/concurrency-and-shared-state/SKILL.md)** for lock discipline and async mutual exclusion.
+
+## Testing background services without proper cleanup
+
+Start, wait on a completion signal (not a delay), verify, then stop with a timeout.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: arbitrary delay, no bounded stop
+[Fact]
+public async Task BackgroundService_WhenStarted_ProcessesItems()
+{
+    var host = new HostBuilder()
+        .ConfigureServices(sc => sc.AddHostedService(_ => new OrderProcessingService(_repo)))
+        .Build();
+    await host.StartAsync();
+    await Task.Delay(100); // arbitrary
+    await host.StopAsync();
+    _repo.Verify(r => r.SaveChangesAsync(default), Times.AtLeastOnce);
+}
+```
+
+```csharp
+// CORRECT: completion signal, bounded shutdown
+[Fact]
+public async Task BackgroundService_WhenStarted_ProcessesItems()
+{
+    var service = new OrderProcessingService(_repo);
+    var host = new HostBuilder()
+        .ConfigureServices(sc => sc.AddHostedService(_ => service))
+        .Build();
+    await host.StartAsync();
+    await service.WaitForProcessingCompleteAsync(default);
+    await host.StopAsync(TimeSpan.FromSeconds(5));
+    _repo.Verify(r => r.SaveChangesAsync(default), Times.AtLeastOnce);
+}
+```
+
+See also: **[background-work-and-hosted-services](skills/background-work-and-hosted-services/SKILL.md)** for lifecycle rules.
+
+## Testing HTTP clients without IHttpClientFactory
+
+`new HttpClient(handler)` per test leaks handlers and sockets. Build the client through `IHttpClientFactory` in tests too.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: direct construction
+var client = new HttpClient(handler) { BaseAddress = new Uri("https://api.example.com") };
+var payments = new PaymentClient(client);
+```
+
+```csharp
+// CORRECT: typed client through the factory pipeline
+[Fact]
+public async Task PaymentClient_WhenCalled_PostsToApi()
+{
+    var handler = new MockHttpMessageHandler();
+    var services = new ServiceCollection();
+    services.AddHttpClient<PaymentClient>(c => c.BaseAddress = new Uri("https://api.example.com"))
+        .AddHttpMessageHandler(() => handler);
+    var client = services.BuildServiceProvider().GetRequiredService<PaymentClient>();
+
+    await client.ProcessPaymentAsync(new PaymentRequest(), default);
+
+    handler.Protected().Verify("SendAsync", Times.Once(),
+        ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+}
+```
+
+See also: **[http-resilience-and-outbound-calls](skills/http-resilience-and-outbound-calls/SKILL.md)** for client construction and resilience rules.
+
+## Testing without proper test data builders
+
+Raw property soup in every test breaks on every schema change. Use a builder.
+
+```csharp
+// non-compiling: illustrative
+// WRONG: 15 lines of setup copied into each test
+var order = new Order
+{
+    Id = 1,
+    CustomerId = 42,
+    Total = 100.50m,
+    Status = OrderStatus.Pending,
+    CreatedAt = DateTime.UtcNow,
+    Items = [new OrderItem { ProductId = 1, Quantity = 2, Price = 50.25m }]
+};
+```
+
+```csharp
+// CORRECT: builder with a sensible default
+public static class OrderBuilder
+{
+    public static OrderBuilder Default => new OrderBuilder().WithCustomer(42).WithItem(1, 2, 50.25m);
+
+    private readonly Order _order = new() { Id = 1, Status = OrderStatus.Pending };
+
+    public OrderBuilder WithCustomer(int id)
+    {
+        _order.CustomerId = id;
+        return this;
+    }
+
+    public OrderBuilder WithItem(int productId, int qty, decimal price)
+    {
+        _order.Items.Add(new OrderItem { ProductId = productId, Quantity = qty, Price = price });
+        _order.Total += qty * price;
+        return this;
+    }
+
+    public Order Build() => _order;
+}
+
+[Fact]
+public async Task CreateOrder_WhenValid_CreatesOrder()
+{
+    var repo = new FakeOrderRepository();
+    await new OrderService(repo).CreateOrderAsync(OrderBuilder.Default.Build(), default);
+    var saved = await repo.GetByIdAsync(1, default);
+    saved!.Total.Should().Be(100.50m);
+}
+```
+
+## Structural rules
+
+- **One behavior per test**, named for the outcome: `UpdateOrder_WhenAlreadyCancelled_ReturnsConflict`. `Test1` fails uninformatively.
+- **Deterministic tests**: inject `TimeProvider` (assert with `FakeTimeProvider`), fixed seeds, no `Task.Delay` synchronization - await a real condition or a `TaskCompletionSource`.
+- **No logic in tests**: a loop or `if` needs its own test. Use `[Theory]`/`[InlineData]` instead.
+- **Setup via builders or object mothers**, not copy-pasted property soup.
+- **Flaky tests are P1**: quarantine within a day, fix or delete within a sprint. A suite people retry is a suite people ignore.
+
+## See also
+
+- **[testing-strategy](skills/testing-strategy/SKILL.md)** - what to test at each layer
+- **[concurrency-and-shared-state](skills/concurrency-and-shared-state/SKILL.md)** - lock discipline and async mutual exclusion
+- **[http-resilience-and-outbound-calls](skills/http-resilience-and-outbound-calls/SKILL.md)** - timeout and retry policy
+- **[background-work-and-hosted-services](skills/background-work-and-hosted-services/SKILL.md)** - background service lifecycle
